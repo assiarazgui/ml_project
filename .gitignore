@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.joblib
+.pytest_cache/
+code_log.txt
+mlruns/
