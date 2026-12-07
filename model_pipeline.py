@@ -4,6 +4,8 @@ import os
 import zipfile
 
 import joblib
+import mlflow
+import mlflow.sklearn
 import pandas as pd
 from sklearn import metrics
 from sklearn.ensemble import GradientBoostingClassifier
@@ -12,6 +14,10 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 
 RANDOM_STATE = 42
+MLFLOW_TRACKING_URI = "sqlite:///mlflow.db"
+MLFLOW_EXPERIMENT = "adult-income"
+REGISTERED_MODEL_NAME = "adult-income-model"
+
 
 COLUMNS = [
     "age",
@@ -258,3 +264,100 @@ def load_model(path="model.joblib"):
     if not os.path.exists(path):
         raise FileNotFoundError(f"Modèle introuvable : {path} (lancez 'train')")
     return joblib.load(path)
+
+
+# Plafond de capital_gain utilisé à l'entraînement (quantile 0.99 de clean_data).
+CAPITAL_GAIN_CAP = 15024.0
+AGE_BINS = [0, 25, 35, 45, 55, 65, 120]
+AGE_LABELS = ["<=25", "26-35", "36-45", "46-55", "56-65", "65+"]
+
+
+def predict(model, scaler, raw):
+    """Prédit la classe de revenu pour une observation brute.
+
+    Entrées : model, scaler (ajustés), raw (dict avec age, workclass,
+              education_num, marital_status, occupation, relationship, race,
+              sex, capital_gain, capital_loss, hours_per_week, native_country).
+    Sortie  : dict {'prediction': 0 ou 1, 'label': str, 'probability': float}.
+    """
+    columns = list(model.feature_names_in_)
+    row = dict.fromkeys(columns, 0.0)
+
+    row.update(
+        age=float(raw["age"]),
+        education_num=float(raw["education_num"]),
+        capital_gain=min(float(raw["capital_gain"]), CAPITAL_GAIN_CAP),
+        capital_loss=float(raw["capital_loss"]),
+        hours_per_week=float(raw["hours_per_week"]),
+        has_capital_gain=int(raw["capital_gain"] > 0),
+        has_capital_loss=int(raw["capital_loss"] > 0),
+        is_us=int(raw["native_country"] == "United-States"),
+    )
+
+    age_group = str(pd.cut([raw["age"]], bins=AGE_BINS, labels=AGE_LABELS)[0])
+    for prefix, value in [
+        ("workclass", raw["workclass"]),
+        ("marital_status", raw["marital_status"]),
+        ("occupation", raw["occupation"]),
+        ("relationship", raw["relationship"]),
+        ("race", raw["race"]),
+        ("sex", raw["sex"]),
+        ("age_group", age_group),
+    ]:
+        col = f"{prefix}_{value}"
+        if col in row:  # sinon : modalité de référence, reste à 0
+            row[col] = 1.0
+
+    df = pd.DataFrame([row], columns=columns)
+    df[NUMERIC_TO_SCALE] = scaler.transform(df[NUMERIC_TO_SCALE])
+
+    pred = int(model.predict(df)[0])
+    proba = float(model.predict_proba(df)[0, 1])
+    return {
+        "prediction": pred,
+        "label": ">50K" if pred == 1 else "<=50K",
+        "probability": round(proba, 4),
+    }
+
+
+def setup_mlflow():
+    """Configure MLflow : stockage SQLite et expérience du projet.
+
+    Sortie : aucune (MLflow est configuré pour les appels suivants).
+    """
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT)
+
+
+def log_run(model, results, scaler_path="scaler.joblib"):
+    """Enregistre un run MLflow : paramètres, métriques, modèle, scaler.
+
+    Entrées : model (modèle scikit-learn entraîné),
+              results (dict de métriques issu de evaluate_model),
+              scaler_path (str, fichier du scaler, ignoré s'il n'existe pas).
+    Sortie  : run_id (str) du run créé.
+    Erreurs : ValueError si model ou results sont vides.
+    """
+    if model is None or not results:
+        raise ValueError("model et results sont requis pour log_run")
+
+    setup_mlflow()
+    run_name = type(model).__name__
+    if hasattr(model, "n_neighbors"):
+        run_name += f"_k{model.n_neighbors}"
+    with mlflow.start_run(run_name=run_name) as run:
+        mlflow.log_param("model_type", type(model).__name__)
+        for name, value in model.get_params().items():
+            mlflow.log_param(name, value)
+        for name, value in results.items():
+            mlflow.log_metric(name, value)
+        mlflow.sklearn.log_model(
+            model,
+            name="model",
+            registered_model_name=REGISTERED_MODEL_NAME,
+            skops_trusted_types=["sklearn.tree._tree.Tree"],
+        )
+        if os.path.exists(scaler_path):
+            mlflow.log_artifact(scaler_path)
+        print(f"Run MLflow enregistré : {run.info.run_id}")
+        return run.info.run_id
